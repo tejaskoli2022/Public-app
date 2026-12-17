@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -19,11 +20,26 @@ from backend.models import (
     RoutingDecision,
     SLAConfig,
     StatusHistory,
+    TrainingFeedback,
+)
+from backend.services_v2.notification_service import create_notification
+from backend.services_v2.sla_v2_service import (
+    calculate_priority_deadline,
+    compute_sla_status_summary,
+    run_multi_level_sla_check,
 )
 from ml.classifier import GrievanceClassifierService, ModelUnavailableError
-from ml.preprocess import redact_pii, validate_complaint_text
+from ml.preprocess import detect_language, redact_pii, validate_complaint_text
+from ml.severity import assess_priority
 
 VALID_STATUSES = ["Received", "Routed", "In Progress", "Resolved"]
+VALID_KANBAN_STAGES = [
+    "Newly Assigned",
+    "In Progress",
+    "Awaiting Information",
+    "Resolution Submitted",
+    "Resolved",
+]
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "Received": {"Routed", "In Progress", "Resolved"},
@@ -99,6 +115,7 @@ def serialize_complaint(complaint: Complaint) -> dict[str, Any]:
                 "actor_role": d.actor_role,
                 "actor_name": d.actor_name,
                 "reason": d.reason,
+                "override_category": d.override_category,
                 "created_at": ensure_utc(d.created_at),
             }
         )
@@ -131,18 +148,50 @@ def serialize_complaint(complaint: Complaint) -> dict[str, Any]:
         for e in complaint.escalations
     ]
 
+    attachments = [
+        {
+            "id": a.id,
+            "file_name": a.file_name,
+            "stored_name": a.stored_name,
+            "url": f"/api/attachments/{a.stored_name}",
+            "content_type": a.content_type,
+            "file_size": a.file_size,
+            "attachment_kind": a.attachment_kind,
+            "description": a.description,
+            "created_at": ensure_utc(a.created_at),
+        }
+        for a in (complaint.attachments or [])
+    ]
+
+    sla_summary = compute_sla_status_summary(complaint)
+
     return {
         "complaint_id": complaint.complaint_id,
+        "tracking_token": complaint.tracking_token,
         "complaint_text": complaint.complaint_text,
         "pii_redacted_fields": json.loads(complaint.pii_redacted_fields or "[]"),
         "area_or_ward": complaint.area_or_ward,
+        "address_text": complaint.address_text,
+        "latitude": complaint.latitude,
+        "longitude": complaint.longitude,
         "source_channel": complaint.source_channel,
+        "detected_language": complaint.detected_language,
         "status": complaint.status,
+        "kanban_stage": complaint.kanban_stage,
         "route_status": complaint.route_status,
+        "priority": complaint.priority,
+        "priority_reason": complaint.priority_reason,
         "assigned_department": dept_name,
+        "assigned_officer": complaint.assigned_officer.full_name if complaint.assigned_officer else None,
+        "assigned_officer_id": complaint.assigned_officer_id,
+        "parent_complaint_id": complaint.parent_complaint_id,
         "sla_config_version": complaint.sla_config_version,
+        "triage_deadline": ensure_utc(complaint.triage_deadline),
         "sla_deadline": ensure_utc(complaint.sla_deadline),
+        "sla_summary": sla_summary,
+        "support_count": complaint.support_count,
         "is_escalated": len(escalations) > 0,
+        "is_demo": complaint.is_demo,
         "created_at": ensure_utc(complaint.created_at),
         "updated_at": ensure_utc(complaint.updated_at),
         "resolved_at": ensure_utc(complaint.resolved_at),
@@ -150,12 +199,66 @@ def serialize_complaint(complaint: Complaint) -> dict[str, Any]:
         "routing_decisions": decisions,
         "status_history": history,
         "escalations": escalations,
+        "attachments": attachments,
     }
 
 
 def serialize_citizen_tracking(complaint: Complaint) -> dict[str, Any]:
-    """Citizen-safe tracking projection: excludes internal reviewer rationales and admin logs."""
+    """Citizen-safe tracking projection: excludes internal reviewer rationales and internal notes."""
     dept_name = complaint.assigned_department.name if complaint.assigned_department else None
+    sla_summary = compute_sla_status_summary(complaint)
+
+    # Include only citizen-visible notes and public resolution evidence
+    citizen_notes = [
+        {
+            "id": n.id,
+            "author_name": n.author_name,
+            "author_role": n.author_role,
+            "content": n.content,
+            "created_at": ensure_utc(n.created_at),
+        }
+        for n in (complaint.notes or [])
+        if n.visibility == "CITIZEN_VISIBLE"
+    ]
+
+    attachments = [
+        {
+            "id": a.id,
+            "file_name": a.file_name,
+            "url": f"/api/attachments/{a.stored_name}",
+            "attachment_kind": a.attachment_kind,
+            "description": a.description,
+            "created_at": ensure_utc(a.created_at),
+        }
+        for a in (complaint.attachments or [])
+    ]
+
+    resolutions = [
+        {
+            "id": r.id,
+            "submitted_by_name": r.submitted_by_name,
+            "action_taken": r.action_taken,
+            "resolution_summary": r.resolution_summary,
+            "before_attachment_id": r.before_attachment_id,
+            "after_attachment_id": r.after_attachment_id,
+            "submitted_at": ensure_utc(r.submitted_at),
+        }
+        for r in (complaint.resolution_evidences or [])
+    ]
+
+    feedbacks = [
+        {
+            "id": f.id,
+            "rating": f.rating,
+            "comment": f.comment,
+            "confirmed_resolved": f.confirmed_resolved,
+            "reopen_requested": f.reopen_requested,
+            "reopen_reason": f.reopen_reason,
+            "created_at": ensure_utc(f.created_at),
+        }
+        for f in (complaint.feedbacks or [])
+    ]
+
     timeline = [
         {
             "status": h.new_status,
@@ -168,20 +271,34 @@ def serialize_citizen_tracking(complaint: Complaint) -> dict[str, Any]:
         }
         for h in complaint.status_history
     ]
+
     return {
         "complaint_id": complaint.complaint_id,
+        "tracking_token": complaint.tracking_token,
         "complaint_text": complaint.complaint_text,
         "area_or_ward": complaint.area_or_ward,
+        "address_text": complaint.address_text,
+        "detected_language": complaint.detected_language,
         "status": complaint.status,
+        "kanban_stage": complaint.kanban_stage,
         "route_status": complaint.route_status,
+        "priority": complaint.priority,
         "assigned_department": dept_name,
+        "assigned_officer": complaint.assigned_officer.full_name if complaint.assigned_officer else None,
+        "triage_deadline": ensure_utc(complaint.triage_deadline),
         "sla_deadline": ensure_utc(complaint.sla_deadline),
+        "sla_summary": sla_summary,
         "is_escalated": len(complaint.escalations) > 0,
+        "support_count": complaint.support_count,
         "created_at": ensure_utc(complaint.created_at),
         "updated_at": ensure_utc(complaint.updated_at),
         "resolved_at": ensure_utc(complaint.resolved_at),
         "status_meanings": STATUS_MEANINGS,
         "status_timeline": timeline,
+        "public_updates": citizen_notes,
+        "attachments": attachments,
+        "resolution_evidences": resolutions,
+        "feedbacks": feedbacks,
     }
 
 
@@ -190,9 +307,14 @@ def load_complaint_or_404(db: Session, complaint_id: str) -> Complaint:
         select(Complaint)
         .options(
             joinedload(Complaint.assigned_department),
+            joinedload(Complaint.assigned_officer),
             joinedload(Complaint.routing_decisions),
             joinedload(Complaint.status_history),
             joinedload(Complaint.escalations),
+            joinedload(Complaint.attachments),
+            joinedload(Complaint.notes),
+            joinedload(Complaint.resolution_evidences),
+            joinedload(Complaint.feedbacks),
         )
         .where(Complaint.complaint_id == complaint_id)
     )
@@ -210,24 +332,43 @@ def submit_complaint(
     actor_role: str = "citizen",
     actor_name: str = "citizen-portal",
     created_at_override: Optional[datetime] = None,
+    address_text: Optional[str] = None,
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    citizen_user_id: Optional[int] = None,
+    is_public: bool = True,
 ) -> Complaint:
     valid, err = validate_complaint_text(complaint_text)
     if not valid:
         raise HTTPException(status_code=422, detail=err)
 
     redacted_text, redactions = redact_pii(complaint_text.strip())
+    lang = detect_language(redacted_text)
+    sev = assess_priority(redacted_text)
     now = ensure_utc(created_at_override) or datetime.now(timezone.utc)
     ref_id = _next_complaint_ref(db)
+    triage_deadline = now + timedelta(hours=6)
 
     complaint = Complaint(
         complaint_id=ref_id,
         complaint_uuid=str(uuid.uuid4()),
+        tracking_token=secrets.token_urlsafe(12),
         complaint_text=redacted_text,
         pii_redacted_fields=json.dumps(redactions),
         area_or_ward=area_or_ward.strip() if area_or_ward else None,
+        address_text=address_text.strip() if address_text else None,
+        latitude=latitude,
+        longitude=longitude,
         source_channel=source_channel or "Web Portal",
+        detected_language=lang,
         status="Received",
+        kanban_stage="Newly Assigned",
         route_status="Manual Review",
+        priority=sev.priority,
+        priority_reason="; ".join(sev.reasons),
+        citizen_user_id=citizen_user_id,
+        triage_deadline=triage_deadline,
+        is_public=is_public,
         created_at=now,
         updated_at=now,
     )
@@ -249,7 +390,11 @@ def submit_complaint(
     try:
         pred = classifier.predict(redacted_text)
         if pred.route_decision == "AUTO_ROUTED":
-            dept = db.scalar(select(Department).where(Department.name == pred.predicted_department, Department.active.is_(True)))
+            dept = db.scalar(
+                select(Department).where(
+                    Department.name == pred.predicted_department, Department.active.is_(True)
+                )
+            )
             if dept is None:
                 raise ModelUnavailableError(f"Predicted department '{pred.predicted_department}' not active.")
 
@@ -257,9 +402,10 @@ def submit_complaint(
             complaint.assigned_department_id = dept.id
             complaint.route_status = "Auto-Routed"
             complaint.status = "Routed"
+            complaint.kanban_stage = "Newly Assigned"
             if sla:
                 complaint.sla_config_version = sla.version
-                complaint.sla_deadline = now + timedelta(hours=sla.resolution_hours)
+                complaint.sla_deadline = calculate_priority_deadline(now, sla, sev.priority)
 
             db.add(
                 RoutingDecision(
@@ -289,6 +435,15 @@ def submit_complaint(
                     created_at=now + timedelta(seconds=1),
                 )
             )
+            create_notification(
+                db,
+                title=f"Complaint Routed: {ref_id}",
+                message=f"Assigned to {dept.name} ({sev.priority} priority).",
+                event_type="DEPARTMENT_ASSIGNED",
+                complaint_id=ref_id,
+                user_id=citizen_user_id,
+                target_role="department_officer",
+            )
         else:
             complaint.route_status = "Manual Review"
             db.add(
@@ -307,6 +462,14 @@ def submit_complaint(
                     reason=f"Confidence {pred.confidence_score:.1%} < threshold {pred.threshold_used:.1%}; deferred to human review.",
                     created_at=now,
                 )
+            )
+            create_notification(
+                db,
+                title=f"Manual Review Needed: {ref_id}",
+                message=f"Low-confidence prediction ({pred.confidence_score:.0%}); triage SLA active.",
+                event_type="PENDING_REVIEW",
+                complaint_id=ref_id,
+                target_role="operator",
             )
     except ModelUnavailableError as exc:
         complaint.route_status = "Manual Review"
@@ -335,6 +498,14 @@ def submit_complaint(
             target_id=complaint.complaint_id,
             details={"reason": str(exc)},
         )
+        create_notification(
+            db,
+            title=f"Classifier Fallback: {ref_id}",
+            message="Classifier unavailable; complaint safely stored in Manual Review.",
+            event_type="MODEL_UNAVAILABLE",
+            complaint_id=ref_id,
+            target_role="admin",
+        )
 
     db.commit()
     db.expire_all()
@@ -349,9 +520,12 @@ def review_complaint(
     reason: str,
     actor_role: str,
     actor_name: str,
+    override_category: Optional[str] = None,
 ) -> Complaint:
     complaint = load_complaint_or_404(db, complaint_id)
-    dept = db.scalar(select(Department).where(Department.name == department_name, Department.active.is_(True)))
+    dept = db.scalar(
+        select(Department).where(Department.name == department_name, Department.active.is_(True))
+    )
     if not dept:
         raise HTTPException(status_code=404, detail=f"Department '{department_name}' not found.")
 
@@ -367,16 +541,23 @@ def review_complaint(
         latest_ml is not None and latest_ml.predicted_department != dept.name
     )
     if is_override and not reason.strip():
-        raise HTTPException(status_code=422, detail="A concise reason is required when overriding the model suggestion.")
+        raise HTTPException(
+            status_code=422,
+            detail="A concise reason is required when overriding the model suggestion.",
+        )
 
     now = datetime.now(timezone.utc)
     sla = get_active_sla(db, dept.id)
 
     complaint.assigned_department_id = dept.id
     complaint.route_status = "Human-Reviewed"
+    complaint.review_lock_user_id = None
+    complaint.review_lock_expires_at = None
     if sla:
         complaint.sla_config_version = sla.version
-        complaint.sla_deadline = now + timedelta(hours=sla.resolution_hours)
+        # Preserve overall complaint age: measure from original created_at rather than resetting clock!
+        base_start = ensure_utc(complaint.created_at) or now
+        complaint.sla_deadline = calculate_priority_deadline(base_start, sla, complaint.priority)
     complaint.updated_at = now
 
     decision_label = "HUMAN_OVERRIDDEN" if is_override else "HUMAN_CONFIRMED"
@@ -393,13 +574,28 @@ def review_complaint(
             decision=decision_label,
             actor_role=actor_role,
             actor_name=actor_name,
+            override_category=override_category,
             reason=reason.strip() or f"Confirmed assignment to {dept.name}.",
             created_at=now,
         )
     )
 
+    if is_override:
+        db.add(
+            TrainingFeedback(
+                complaint_pk=complaint.id,
+                complaint_text=complaint.complaint_text,
+                original_prediction=latest_ml.predicted_department if latest_ml else None,
+                corrected_label=dept.name,
+                review_status="PENDING",
+                reviewed_by=actor_name,
+                created_at=now,
+            )
+        )
+
     if complaint.status == "Received":
         complaint.status = "Routed"
+        complaint.kanban_stage = "Newly Assigned"
         db.add(
             StatusHistory(
                 complaint_pk=complaint.id,
@@ -433,9 +629,20 @@ def review_complaint(
         details={
             "previous_prediction": latest_ml.predicted_department if latest_ml else None,
             "assigned_department": dept.name,
+            "override_category": override_category,
             "reason": reason.strip(),
         },
     )
+    create_notification(
+        db,
+        title=f"Assigned to {dept.name}: {complaint.complaint_id}",
+        message=f"Triage completed ({decision_label.replace('_', ' ').title()}).",
+        event_type="DEPARTMENT_ASSIGNED",
+        complaint_id=complaint.complaint_id,
+        user_id=complaint.citizen_user_id,
+        target_role="department_officer",
+    )
+
     db.commit()
     db.expire_all()
     return load_complaint_or_404(db, complaint.complaint_id)
@@ -449,6 +656,7 @@ def update_complaint_status(
     reassign_department: Optional[str],
     actor_role: str,
     actor_name: str,
+    kanban_stage: Optional[str] = None,
 ) -> Complaint:
     complaint = load_complaint_or_404(db, complaint_id)
     if new_status not in VALID_STATUSES:
@@ -467,7 +675,11 @@ def update_complaint_status(
         note_parts.append(note.strip())
 
     if reassign_department:
-        dept = db.scalar(select(Department).where(Department.name == reassign_department, Department.active.is_(True)))
+        dept = db.scalar(
+            select(Department).where(
+                Department.name == reassign_department, Department.active.is_(True)
+            )
+        )
         if not dept:
             raise HTTPException(status_code=404, detail=f"Department '{reassign_department}' not found.")
         old_dept = complaint.assigned_department.name if complaint.assigned_department else "Unassigned"
@@ -476,7 +688,9 @@ def update_complaint_status(
         complaint.route_status = "Human-Reviewed"
         if sla:
             complaint.sla_config_version = sla.version
-            complaint.sla_deadline = now + timedelta(hours=sla.resolution_hours)
+            # Preserve overall complaint age from created_at (Section 11)
+            base_start = ensure_utc(complaint.created_at) or now
+            complaint.sla_deadline = calculate_priority_deadline(base_start, sla, complaint.priority)
         latest_ml = next((d for d in reversed(complaint.routing_decisions) if d.predicted_department), None)
         db.add(
             RoutingDecision(
@@ -491,6 +705,7 @@ def update_complaint_status(
                 decision="HUMAN_OVERRIDDEN",
                 actor_role=actor_role,
                 actor_name=actor_name,
+                override_category="Wrong jurisdiction",
                 reason=f"Reassigned from {old_dept} to {dept.name}. {note.strip()}".strip(),
                 created_at=now,
             )
@@ -498,6 +713,14 @@ def update_complaint_status(
         note_parts.append(f"Reassigned from {old_dept} to {dept.name}.")
 
     complaint.status = new_status
+    if kanban_stage and kanban_stage in VALID_KANBAN_STAGES:
+        complaint.kanban_stage = kanban_stage
+    else:
+        complaint.kanban_stage = (
+            "Resolved" if new_status == "Resolved"
+            else "In Progress" if new_status == "In Progress"
+            else "Newly Assigned"
+        )
     complaint.updated_at = now
     if new_status == "Resolved":
         complaint.resolved_at = now
@@ -522,8 +745,22 @@ def update_complaint_status(
         actor_role=actor_role,
         actor_name=actor_name,
         target_id=complaint.complaint_id,
-        details={"old_status": old_status, "new_status": new_status, "reassign_department": reassign_department},
+        details={
+            "old_status": old_status,
+            "new_status": new_status,
+            "kanban_stage": complaint.kanban_stage,
+            "reassign_department": reassign_department,
+        },
     )
+    create_notification(
+        db,
+        title=f"Status Update: {complaint.complaint_id}",
+        message=f"Moved from {old_status} to {new_status}.",
+        event_type="STATUS_UPDATED",
+        complaint_id=complaint.complaint_id,
+        user_id=complaint.citizen_user_id,
+    )
+
     db.commit()
     db.expire_all()
     return load_complaint_or_404(db, complaint.complaint_id)
@@ -535,65 +772,4 @@ def run_sla_overdue_check(
     actor_role: str = "scheduler",
     actor_name: str = "apscheduler",
 ) -> dict[str, Any]:
-    """Idempotent SLA overdue check (Appendix E.3, TC-06, TC-07, TC-08, TC-10)."""
-    check_time = ensure_utc(now) or datetime.now(timezone.utc)
-
-    open_complaints = db.scalars(
-        select(Complaint)
-        .options(joinedload(Complaint.assigned_department), joinedload(Complaint.escalations))
-        .where(
-            Complaint.status != "Resolved",
-            Complaint.sla_deadline.is_not(None),
-            Complaint.assigned_department_id.is_not(None),
-        )
-    ).unique().all()
-
-    created_ids: list[str] = []
-    skipped_existing = 0
-
-    for comp in open_complaints:
-        deadline = ensure_utc(comp.sla_deadline)
-        if deadline is None or check_time <= deadline:
-            continue
-
-        sla_ver = comp.sla_config_version or 1
-        already_exists = any(e.sla_config_version == sla_ver for e in comp.escalations)
-        if already_exists:
-            skipped_existing += 1
-            continue
-
-        dept_name = comp.assigned_department.name if comp.assigned_department else "Unknown"
-        esc = Escalation(
-            complaint_pk=comp.id,
-            department_name=dept_name,
-            sla_config_version=sla_ver,
-            sla_deadline=deadline,
-            detected_at=check_time,
-            escalation_level="L1 Senior Officer",
-            status="OPEN",
-            note=f"Open case exceeded SLA deadline ({deadline.isoformat()}) under rule v{sla_ver}.",
-        )
-        db.add(esc)
-        created_ids.append(comp.complaint_id)
-        log_audit(
-            db,
-            event_type="SLA_ESCALATED",
-            actor_role=actor_role,
-            actor_name=actor_name,
-            target_id=comp.complaint_id,
-            details={
-                "department": dept_name,
-                "sla_config_version": sla_ver,
-                "sla_deadline": deadline.isoformat(),
-                "detected_at": check_time.isoformat(),
-            },
-        )
-
-    db.commit()
-    return {
-        "checked_at": check_time.isoformat(),
-        "evaluated_open_cases": len(open_complaints),
-        "new_escalations_created": len(created_ids),
-        "already_escalated_skipped": skipped_existing,
-        "escalated_complaint_ids": created_ids,
-    }
+    return run_multi_level_sla_check(db=db, now=now, actor_role=actor_role, actor_name=actor_name)

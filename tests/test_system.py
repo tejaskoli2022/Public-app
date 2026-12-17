@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,7 +23,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture()
-def test_client(tmp_path: Path):
+def test_client(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CIVICFLOW_TEST_LEGACY_HEADERS", "1")
+    monkeypatch.setenv("CIVICFLOW_SKIP_STARTUP_SEED", "1")
     db_file = tmp_path / "test_grievance.db"
     test_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False}, future=True)
     TestingSessionLocal = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)

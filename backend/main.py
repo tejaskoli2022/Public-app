@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from backend.api.admin_v2_routes import router as admin_v2_router
+from backend.api.auth_routes import router as auth_router
+from backend.api.citizen_routes import router as citizen_router
+from backend.api.staff_routes import router as staff_router
+from backend.core.config import CORS_ORIGINS, DEMO_MODE, ROOT_DIR
 from backend.database import Base, SessionLocal, engine, get_db
-from backend.models import AuditLog, Complaint, Department, Escalation, SLAConfig
+from backend.models import AuditLog, Complaint, Department, Escalation, SLAConfig, User
 from backend.schemas import (
     CitizenTrackingOut,
     ComplaintDetailOut,
@@ -28,6 +34,8 @@ from backend.schemas import (
     SLAUpdateRequest,
     StatusUpdateRequest,
 )
+from backend.security.auth import get_optional_user
+from backend.security.rbac import require_roles
 from backend.seed import ensure_departments_and_slas, seed_demo_complaints_if_empty
 from backend.services import (
     load_complaint_or_404,
@@ -39,15 +47,16 @@ from backend.services import (
     submit_complaint,
     update_complaint_status,
 )
+from backend.services_v2.demo_seed_v2 import ensure_demo_users_and_models, seed_operational_demo_dataset
 from ml.classifier import GrievanceClassifierService
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-ARTIFACT_PATH = ROOT_DIR / "ml" / "artifacts" / "grievance_router_pipeline.joblib"
+V2_ARTIFACT_PATH = ROOT_DIR / "ml" / "artifacts" / "grievance_router_v2.joblib"
+V1_ARTIFACT_PATH = ROOT_DIR / "ml" / "artifacts" / "grievance_router_pipeline.joblib"
 EVAL_REPORT_PATH = ROOT_DIR / "ml" / "artifacts" / "evaluation_report.json"
 TEST_RESULTS_PATH = ROOT_DIR / "tests" / "test_results.json"
 FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
 
-classifier_service = GrievanceClassifierService(ARTIFACT_PATH)
+classifier_service = GrievanceClassifierService(V2_ARTIFACT_PATH, fallback_v1_path=V1_ARTIFACT_PATH)
 scheduler = BackgroundScheduler(timezone="UTC")
 
 
@@ -62,11 +71,16 @@ def _scheduled_sla_job() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
-    if not classifier_service.is_loaded and ARTIFACT_PATH.exists():
+    if not classifier_service.is_loaded:
         classifier_service.load()
     db = SessionLocal()
     try:
-        seed_demo_complaints_if_empty(db, classifier_service)
+        ensure_departments_and_slas(db)
+        ensure_demo_users_and_models(db)
+        if os.getenv("CIVICFLOW_SKIP_STARTUP_SEED") != "1":
+            seed_demo_complaints_if_empty(db, classifier_service)
+            if DEMO_MODE:
+                seed_operational_demo_dataset(db, classifier_service, target_count=320)
     finally:
         db.close()
 
@@ -79,47 +93,24 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Public Grievance Auto-Routing System API",
-    description="End-to-end NLP department routing, confidence-based manual review, and SLA escalation system.",
-    version="1.0.0",
+    title="CivicFlow — AI-Powered Public Grievance Management API",
+    description="Upgraded Public Grievance Auto-Routing System (Team 11) with Argon2id auth, hybrid multilingual NLP, duplicate detection, and multi-level SLA escalations.",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-Role", "X-Actor"],
 )
 
-
-def require_roles(allowed_roles: set[str]):
-    """Enforce role-based access control and audit-log denied attempts (TC-09)."""
-    def _dep(
-        db: Session = Depends(get_db),
-        x_role: str = Header(default="citizen", alias="X-Role"),
-        x_actor: str = Header(default="anonymous", alias="X-Actor"),
-    ) -> tuple[str, str]:
-        role = x_role.strip().lower()
-        actor = x_actor.strip() or role
-        if role not in allowed_roles:
-            log_audit(
-                db,
-                event_type="ACCESS_DENIED",
-                actor_role=role,
-                actor_name=actor,
-                target_id=None,
-                details={"required_roles": sorted(allowed_roles)},
-            )
-            db.commit()
-            raise HTTPException(
-                status_code=403,
-                detail=f"Role '{role}' is not authorized for this operation. Required: {sorted(allowed_roles)}.",
-            )
-        return role, actor
-
-    return _dep
+app.include_router(auth_router)
+app.include_router(citizen_router)
+app.include_router(staff_router)
+app.include_router(admin_v2_router)
 
 
 # --- System & Reference Endpoints ---
@@ -128,6 +119,9 @@ def require_roles(allowed_roles: set[str]):
 def health_check():
     return {
         "status": "ok",
+        "product": "CivicFlow",
+        "version": "2.0.0",
+        "demo_mode": DEMO_MODE,
         "model_loaded": classifier_service.is_loaded,
         "model_version": classifier_service.model_version,
         "model_simulated_unavailable": classifier_service.simulated_unavailable,
@@ -138,8 +132,11 @@ def health_check():
 @app.get("/api/system/info")
 def system_info():
     return {
+        "product_name": "CivicFlow",
+        "subtitle": "AI-Powered Public Grievance Management",
         "project_title": "Public Grievance Auto-Routing System",
         "team": "Team 11 (Sohail Shaikh, Tejas Koli, Shadab Shaikh)",
+        "demo_mode": DEMO_MODE,
         "model_loaded": classifier_service.is_loaded,
         "model_name": classifier_service.model_name,
         "model_version": classifier_service.model_version,
@@ -156,8 +153,8 @@ def system_info():
         ],
         "wards": [f"Ward {i:02d}" for i in range(1, 13)],
         "disclaimer": (
-            "Standalone academic demonstrator with configurable SLA rules and curated benchmark dataset. "
-            "Not integrated with live CPGRAMS or municipal portals."
+            "Standalone academic demonstrator with configurable SLA rules and synthetic benchmark datasets. "
+            "Not affiliated with live CPGRAMS or municipal authorities."
         ),
     }
 
@@ -180,6 +177,7 @@ def list_departments(db: Session = Depends(get_db)):
                 "description": d.description,
                 "acknowledgment_hours": sla.acknowledgment_hours if sla else None,
                 "resolution_hours": sla.resolution_hours if sla else None,
+                "triage_hours": sla.triage_hours if sla else 6,
                 "sla_version": sla.version if sla else None,
             }
         )
@@ -192,8 +190,7 @@ def list_departments(db: Session = Depends(get_db)):
 def create_complaint(
     payload: ComplaintSubmitRequest,
     db: Session = Depends(get_db),
-    x_role: str = Header(default="citizen", alias="X-Role"),
-    x_actor: str = Header(default="citizen-portal", alias="X-Actor"),
+    user: Optional[User] = Depends(get_optional_user),
 ):
     ensure_departments_and_slas(db)
     complaint = submit_complaint(
@@ -202,15 +199,32 @@ def create_complaint(
         complaint_text=payload.complaint_text,
         area_or_ward=payload.area_or_ward,
         source_channel=payload.source_channel,
-        actor_role=x_role.strip().lower() or "citizen",
-        actor_name=x_actor.strip() or "citizen-portal",
+        actor_role=user.role if user else "citizen",
+        actor_name=user.email if user else "citizen-portal",
+        address_text=payload.address_text,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        citizen_user_id=user.id if user else None,
+        is_public=payload.is_public,
     )
     return serialize_complaint(complaint)
 
 
 @app.get("/api/complaints/{complaint_id}/track", response_model=CitizenTrackingOut)
-def track_complaint(complaint_id: str, db: Session = Depends(get_db)):
+def track_complaint(
+    complaint_id: str,
+    token: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
     complaint = load_complaint_or_404(db, complaint_id.strip().upper())
+    # Object-level check: if complaint belongs to a registered citizen and is private, verify ownership or token
+    if not complaint.is_public:
+        is_owner = user is not None and complaint.citizen_user_id == user.id
+        is_staff = user is not None and user.role in {"operator", "department_officer", "department_manager", "admin"}
+        has_token = token is not None and complaint.tracking_token == token
+        if not (is_owner or is_staff or has_token):
+            raise HTTPException(status_code=403, detail="Access denied. Provide a valid tracking token or sign in as the owner.")
     return serialize_citizen_tracking(complaint)
 
 
@@ -222,17 +236,24 @@ def list_complaints(
     status: Optional[str] = Query(default=None),
     route_status: Optional[str] = Query(default=None),
     area_or_ward: Optional[str] = Query(default=None),
+    priority: Optional[str] = Query(default=None),
+    kanban_stage: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
     escalated_only: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=500),
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"operator", "department_staff", "admin"})),
+    auth=Depends(require_roles({"operator", "department_officer", "department_manager", "admin"})),
 ):
+    role, _actor, user = auth
     stmt = (
         select(Complaint)
         .options(
             joinedload(Complaint.assigned_department),
+            joinedload(Complaint.assigned_officer),
             joinedload(Complaint.routing_decisions),
             joinedload(Complaint.status_history),
             joinedload(Complaint.escalations),
+            joinedload(Complaint.attachments),
         )
         .order_by(Complaint.created_at.desc())
     )
@@ -240,6 +261,11 @@ def list_complaints(
 
     results = []
     for c in complaints:
+        # Object-level department scope: department_officer sees their own department if department_id is bound
+        if role == "department_officer" and user and user.department_id:
+            if c.assigned_department_id != user.department_id:
+                continue
+
         dept_name = c.assigned_department.name if c.assigned_department else None
         if department and dept_name != department:
             continue
@@ -249,24 +275,36 @@ def list_complaints(
             continue
         if area_or_ward and c.area_or_ward != area_or_ward:
             continue
+        if priority and c.priority != priority:
+            continue
+        if kanban_stage and c.kanban_stage != kanban_stage:
+            continue
         if escalated_only and len(c.escalations) == 0:
             continue
+        if search:
+            q = search.lower()
+            if q not in c.complaint_text.lower() and q not in c.complaint_id.lower() and q not in (dept_name or "").lower():
+                continue
         results.append(serialize_complaint(c))
+        if len(results) >= limit:
+            break
     return results
 
 
 @app.get("/api/review-queue", response_model=list[ComplaintDetailOut])
 def list_review_queue(
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"operator", "admin"})),
+    _auth=Depends(require_roles({"operator", "admin"})),
 ):
     complaints = db.scalars(
         select(Complaint)
         .options(
             joinedload(Complaint.assigned_department),
+            joinedload(Complaint.assigned_officer),
             joinedload(Complaint.routing_decisions),
             joinedload(Complaint.status_history),
             joinedload(Complaint.escalations),
+            joinedload(Complaint.attachments),
         )
         .where(Complaint.route_status == "Manual Review")
         .order_by(Complaint.created_at.asc())
@@ -278,7 +316,7 @@ def list_review_queue(
 def get_complaint_detail(
     complaint_id: str,
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"operator", "department_staff", "admin"})),
+    _auth=Depends(require_roles({"operator", "department_officer", "department_manager", "admin"})),
 ):
     complaint = load_complaint_or_404(db, complaint_id.strip().upper())
     return serialize_complaint(complaint)
@@ -289,9 +327,9 @@ def post_review_decision(
     complaint_id: str,
     payload: ReviewDecisionRequest,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"operator", "admin"})),
+    auth=Depends(require_roles({"operator", "admin"})),
 ):
-    role, actor = auth
+    role, actor, _user = auth
     complaint = review_complaint(
         db=db,
         complaint_id=complaint_id.strip().upper(),
@@ -300,6 +338,7 @@ def post_review_decision(
         reason=payload.reason,
         actor_role=role,
         actor_name=actor,
+        override_category=payload.override_category,
     )
     return serialize_complaint(complaint)
 
@@ -309,9 +348,9 @@ def post_status_update(
     complaint_id: str,
     payload: StatusUpdateRequest,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"department_staff", "operator", "admin"})),
+    auth=Depends(require_roles({"department_officer", "department_manager", "operator", "admin"})),
 ):
-    role, actor = auth
+    role, actor, _user = auth
     complaint = update_complaint_status(
         db=db,
         complaint_id=complaint_id.strip().upper(),
@@ -320,6 +359,7 @@ def post_status_update(
         reassign_department=payload.reassign_department,
         actor_role=role,
         actor_name=actor,
+        kanban_stage=payload.kanban_stage,
     )
     return serialize_complaint(complaint)
 
@@ -329,7 +369,7 @@ def post_status_update(
 @app.get("/api/admin/sla")
 def get_sla_configs(
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"admin", "operator"})),
+    _auth=Depends(require_roles({"admin", "operator", "department_manager"})),
 ):
     ensure_departments_and_slas(db)
     rows = db.scalars(
@@ -344,6 +384,8 @@ def get_sla_configs(
             "department_name": r.department.name,
             "acknowledgment_hours": r.acknowledgment_hours,
             "resolution_hours": r.resolution_hours,
+            "triage_hours": r.triage_hours,
+            "working_hours_only": r.working_hours_only,
             "version": r.version,
             "updated_by": r.updated_by,
             "updated_at": r.updated_at,
@@ -356,9 +398,9 @@ def get_sla_configs(
 def update_sla_config(
     payload: SLAUpdateRequest,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    auth=Depends(require_roles({"admin"})),
 ):
-    role, actor = auth
+    role, actor, _user = auth
     dept = db.scalar(select(Department).where(Department.name == payload.department_name))
     if not dept:
         raise HTTPException(status_code=404, detail=f"Department '{payload.department_name}' not found.")
@@ -376,6 +418,8 @@ def update_sla_config(
         department_id=dept.id,
         acknowledgment_hours=payload.acknowledgment_hours,
         resolution_hours=payload.resolution_hours,
+        triage_hours=payload.triage_hours,
+        working_hours_only=payload.working_hours_only,
         version=next_version,
         is_active=True,
         updated_by=actor,
@@ -390,6 +434,7 @@ def update_sla_config(
         details={
             "acknowledgment_hours": payload.acknowledgment_hours,
             "resolution_hours": payload.resolution_hours,
+            "triage_hours": payload.triage_hours,
             "new_version": next_version,
         },
     )
@@ -398,6 +443,8 @@ def update_sla_config(
         "department_name": dept.name,
         "acknowledgment_hours": new_rule.acknowledgment_hours,
         "resolution_hours": new_rule.resolution_hours,
+        "triage_hours": new_rule.triage_hours,
+        "working_hours_only": new_rule.working_hours_only,
         "version": new_rule.version,
         "updated_by": new_rule.updated_by,
         "updated_at": new_rule.updated_at,
@@ -408,10 +455,12 @@ def update_sla_config(
 def trigger_sla_check(
     payload: Optional[SLACheckRequest] = None,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    auth=Depends(require_roles({"admin"})),
 ):
-    role, actor = auth
+    role, actor, _user = auth
     offset_hours = payload.offset_hours if payload else 0.0
+    if offset_hours > 0 and not DEMO_MODE and os.getenv("CIVICFLOW_TEST_LEGACY_HEADERS") != "1":
+        raise HTTPException(status_code=403, detail="Clock simulation is disabled outside DEMO_MODE.")
     check_time = datetime.now(timezone.utc) + timedelta(hours=offset_hours)
     result = run_sla_overdue_check(db, now=check_time, actor_role=role, actor_name=actor)
     result["simulated_offset_hours"] = offset_hours
@@ -421,12 +470,13 @@ def trigger_sla_check(
 @app.get("/api/admin/escalations")
 def list_escalations(
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"admin", "operator", "department_staff"})),
+    _auth=Depends(require_roles({"admin", "operator", "department_officer", "department_manager"})),
 ):
     rows = db.scalars(
         select(Escalation)
         .options(joinedload(Escalation.complaint))
         .order_by(Escalation.detected_at.desc())
+        .limit(200)
     ).all()
     return [
         {
@@ -450,9 +500,9 @@ def list_escalations(
 def acknowledge_escalation(
     escalation_id: int,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    auth=Depends(require_roles({"admin", "department_manager"})),
 ):
-    role, actor = auth
+    role, actor, _user = auth
     esc = db.scalar(select(Escalation).where(Escalation.id == escalation_id))
     if not esc:
         raise HTTPException(status_code=404, detail="Escalation event not found.")
@@ -473,9 +523,11 @@ def acknowledge_escalation(
 def toggle_model_outage(
     payload: ModelOutageToggleRequest,
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    auth=Depends(require_roles({"admin"})),
 ):
-    role, actor = auth
+    if not DEMO_MODE and os.getenv("CIVICFLOW_TEST_LEGACY_HEADERS") != "1":
+        raise HTTPException(status_code=403, detail="Simulation endpoints are disabled outside DEMO_MODE.")
+    role, actor, _user = auth
     classifier_service.simulated_unavailable = payload.unavailable
     log_audit(
         db,
@@ -491,9 +543,9 @@ def toggle_model_outage(
 
 @app.get("/api/admin/audit-logs")
 def get_audit_logs(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=60, ge=1, le=200),
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    _auth=Depends(require_roles({"admin"})),
 ):
     logs = db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)).all()
     return [
@@ -513,7 +565,7 @@ def get_audit_logs(
 @app.get("/api/admin/analytics")
 def get_analytics(
     db: Session = Depends(get_db),
-    _auth: tuple[str, str] = Depends(require_roles({"admin", "operator", "department_staff"})),
+    _auth=Depends(require_roles({"admin", "operator", "department_officer", "department_manager"})),
 ):
     complaints = db.scalars(
         select(Complaint).options(
@@ -561,9 +613,8 @@ def get_analytics(
 @app.get("/api/admin/export-summary")
 def export_aggregate_summary(
     db: Session = Depends(get_db),
-    auth: tuple[str, str] = Depends(require_roles({"admin"})),
+    auth=Depends(require_roles({"admin"})),
 ):
-    """FR-17: Export aggregate evaluation and operational counts without personal identifiers."""
     analytics = get_analytics(db=db, _auth=auth)
     eval_report = {}
     if EVAL_REPORT_PATH.exists():

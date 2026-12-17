@@ -1,225 +1,135 @@
-import React, { useEffect, useState } from 'react';
-import {
-  ClipboardList,
-  FlaskConical,
-  Inbox,
-  Landmark,
-  Shield,
-  SlidersHorizontal,
-  UserCheck,
-} from 'lucide-react';
-import { api, type AuthContext } from './api';
-import type { Role, SystemInfo } from './types';
-import { CitizenPortal } from './components/CitizenPortal';
-import { ReviewQueueView } from './components/ReviewQueueView';
-import { DepartmentQueueView } from './components/DepartmentQueueView';
-import { AdminDashboardView } from './components/AdminDashboardView';
-import { EvaluationLabView } from './components/EvaluationLabView';
+import React, { Suspense, useEffect, useState } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Toaster } from 'sonner';
+import { CommandPalette } from './components/ui/CommandPalette';
+import { SkeletonCard } from './components/ui/Primitives';
+import { AuthProvider } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { CitizenLayout } from './layouts/CitizenLayout';
+import { StaffLayout } from './layouts/StaffLayout';
 
-type TabKey = 'citizen' | 'review' | 'departments' | 'admin' | 'evaluation';
+// Route-level lazy loading for fast initial load
+const HomePage = React.lazy(() => import('./pages/citizen/HomePage').then((m) => ({ default: m.HomePage })));
+const ReportIssueWizard = React.lazy(() =>
+  import('./pages/citizen/ReportIssueWizard').then((m) => ({ default: m.ReportIssueWizard }))
+);
+const TrackComplaintPage = React.lazy(() =>
+  import('./pages/citizen/TrackComplaintPage').then((m) => ({ default: m.TrackComplaintPage }))
+);
+const MyComplaintsPage = React.lazy(() =>
+  import('./pages/citizen/MyComplaintsPage').then((m) => ({ default: m.MyComplaintsPage }))
+);
+const CommunityIssuesPage = React.lazy(() =>
+  import('./pages/citizen/CommunityIssuesPage').then((m) => ({ default: m.CommunityIssuesPage }))
+);
+const HelpPage = React.lazy(() => import('./pages/citizen/HelpPage').then((m) => ({ default: m.HelpPage })));
+const LoginPage = React.lazy(() => import('./pages/AuthPages').then((m) => ({ default: m.LoginPage })));
+const ProfilePage = React.lazy(() => import('./pages/AuthPages').then((m) => ({ default: m.ProfilePage })));
 
-const ROLE_DEFAULTS: Record<Role, { label: string; actor: string }> = {
-  citizen: { label: 'Citizen', actor: 'citizen-portal' },
-  operator: { label: 'Intake Operator', actor: 'intake-op-01' },
-  department_staff: { label: 'Department Staff', actor: 'dept-officer-01' },
-  admin: { label: 'Administrator', actor: 'admin-chief-01' },
-};
+const StaffDashboardPage = React.lazy(() =>
+  import('./pages/staff/StaffDashboardPage').then((m) => ({ default: m.StaffDashboardPage }))
+);
+const DepartmentWorkspacePage = React.lazy(() =>
+  import('./pages/staff/DepartmentWorkspacePage').then((m) => ({ default: m.DepartmentWorkspacePage }))
+);
+const ManualReviewWorkspacePage = React.lazy(() =>
+  import('./pages/staff/ManualReviewWorkspacePage').then((m) => ({ default: m.ManualReviewWorkspacePage }))
+);
+const MLIntelligenceLabPage = React.lazy(() =>
+  import('./pages/staff/MLIntelligenceLabPage').then((m) => ({ default: m.MLIntelligenceLabPage }))
+);
+const GeoInsightsPage = React.lazy(() =>
+  import('./pages/staff/GeoInsightsPage').then((m) => ({ default: m.GeoInsightsPage }))
+);
+const EscalationsPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.EscalationsPage }))
+);
+const DuplicatesPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.DuplicatesPage }))
+);
+const ModelFeedbackPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.ModelFeedbackPage }))
+);
+const UsersAdminPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.UsersAdminPage }))
+);
+const AuditLogsPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.AuditLogsPage }))
+);
+const SettingsDemoPage = React.lazy(() =>
+  import('./pages/staff/OperationsPages').then((m) => ({ default: m.SettingsDemoPage }))
+);
+
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { staleTime: 20_000, refetchOnWindowFocus: false } },
+});
+
+const PageFallback = () => (
+  <div className="max-w-5xl mx-auto p-6">
+    <SkeletonCard rows={4} />
+  </div>
+);
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('citizen');
-  const [role, setRole] = useState<Role>('admin');
-  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
-  const [reviewCount, setReviewCount] = useState<number>(0);
-
-  const auth: AuthContext = {
-    role,
-    actor: ROLE_DEFAULTS[role].actor,
-  };
-
-  const refreshSystemState = async () => {
-    try {
-      const info = await api.getSystemInfo(auth);
-      setSystemInfo(info);
-    } catch {
-      // ignore initial boot hiccups
-    }
-    if (role === 'operator' || role === 'admin') {
-      try {
-        const rq = await api.listReviewQueue(auth);
-        setReviewCount(rq.length);
-      } catch {
-        setReviewCount(0);
-      }
-    }
-  };
+  const [commandOpen, setCommandOpen] = useState(false);
 
   useEffect(() => {
-    refreshSystemState();
-  }, [role]);
-
-  const handleRoleChange = (nextRole: Role) => {
-    setRole(nextRole);
-  };
-
-  const tabs: { key: TabKey; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { key: 'citizen', label: 'Citizen Portal', icon: <Landmark className="w-4 h-4" /> },
-    {
-      key: 'review',
-      label: 'Manual Review Queue',
-      icon: <Inbox className="w-4 h-4" />,
-      badge: reviewCount > 0 ? reviewCount : undefined,
-    },
-    { key: 'departments', label: 'Department Queues', icon: <ClipboardList className="w-4 h-4" /> },
-    { key: 'admin', label: 'Admin & SLA Center', icon: <SlidersHorizontal className="w-4 h-4" /> },
-    { key: 'evaluation', label: 'ML Evaluation Lab', icon: <FlaskConical className="w-4 h-4" /> },
-  ];
-
-  const departments = systemInfo?.departments ?? [
-    'Roads',
-    'Water Supply',
-    'Electricity',
-    'Sanitation',
-    'Drainage',
-    'Public Health',
-    'Others',
-  ];
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((o) => !o);
+      }
+      if (e.key === 'Escape') setCommandOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Top Header */}
-      <header className="bg-[#0F2942] text-white border-b border-slate-800 sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-teal-500/20 border border-teal-400/30 flex items-center justify-center">
-              <Shield className="w-5 h-5 text-teal-300" />
-            </div>
-            <div>
-              <h1 className="text-base sm:text-lg font-bold tracking-tight">
-                Public Grievance Auto-Routing System
-              </h1>
-              <p className="text-xs text-slate-300">
-                NLP Confidence Triage · Manual Fallback · SLA Auto-Escalation (Team 11)
-              </p>
-            </div>
-          </div>
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <Suspense fallback={<PageFallback />}>
+              <Routes>
+                <Route element={<CitizenLayout onOpenCommand={() => setCommandOpen(true)} />}>
+                  <Route path="/" element={<HomePage />} />
+                  <Route path="/report" element={<ReportIssueWizard />} />
+                  <Route path="/track" element={<TrackComplaintPage />} />
+                  <Route path="/my-complaints" element={<MyComplaintsPage />} />
+                  <Route path="/community" element={<CommunityIssuesPage />} />
+                  <Route path="/help" element={<HelpPage />} />
+                  <Route path="/login" element={<LoginPage />} />
+                  <Route path="/profile" element={<ProfilePage />} />
+                </Route>
 
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Live Model Pill */}
-            <div
-              className={`px-3 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 ${
-                systemInfo?.model_simulated_unavailable
-                  ? 'bg-rose-950/70 border-rose-400/50 text-rose-200'
-                  : 'bg-teal-950/70 border-teal-400/40 text-teal-200'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  systemInfo?.model_simulated_unavailable ? 'bg-rose-400' : 'bg-teal-400'
-                }`}
-              />
-              {systemInfo?.model_simulated_unavailable
-                ? 'Model Offline (Manual Fallback)'
-                : `ML Online · τ=${systemInfo ? (systemInfo.confidence_threshold * 100).toFixed(0) : 65}%`}
-            </div>
+                <Route path="/staff" element={<StaffLayout onOpenCommand={() => setCommandOpen(true)} />}>
+                  <Route index element={<Navigate to="dashboard" replace />} />
+                  <Route path="dashboard" element={<StaffDashboardPage />} />
+                  <Route path="complaints" element={<DepartmentWorkspacePage />} />
+                  <Route path="review" element={<ManualReviewWorkspacePage />} />
+                  <Route path="escalations" element={<EscalationsPage />} />
+                  <Route path="duplicates" element={<DuplicatesPage />} />
+                  <Route path="geo" element={<GeoInsightsPage />} />
+                  <Route path="analytics" element={<StaffDashboardPage />} />
+                  <Route path="ml-lab" element={<MLIntelligenceLabPage />} />
+                  <Route path="feedback" element={<ModelFeedbackPage />} />
+                  <Route path="users" element={<UsersAdminPage />} />
+                  <Route path="audit" element={<AuditLogsPage />} />
+                  <Route path="settings" element={<SettingsDemoPage />} />
+                </Route>
 
-            {/* Active Role Switcher */}
-            <div className="flex items-center gap-2 bg-white/10 rounded-lg px-2.5 py-1 border border-white/15">
-              <UserCheck className="w-3.5 h-3.5 text-teal-300" />
-              <label htmlFor="role-select" className="text-xs text-slate-200">
-                Role:
-              </label>
-              <select
-                id="role-select"
-                value={role}
-                onChange={(e) => handleRoleChange(e.target.value as Role)}
-                className="bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer"
-              >
-                {Object.entries(ROLE_DEFAULTS).map(([k, v]) => (
-                  <option key={k} value={k} className="text-slate-900">
-                    {v.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
 
-        {/* Navigation Tabs */}
-        <div className="bg-white text-slate-700 border-b border-slate-200">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto gap-1">
-            {tabs.map((tab) => {
-              const active = activeTab === tab.key;
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={() => setActiveTab(tab.key)}
-                  className={`inline-flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 whitespace-nowrap transition cursor-pointer ${
-                    active
-                      ? 'border-[#0F2942] text-[#0F2942] font-semibold'
-                      : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-                  }`}
-                >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  {tab.badge !== undefined && (
-                    <span className="px-1.5 py-0.5 text-[11px] rounded-full bg-amber-100 text-amber-800 font-bold mono-num">
-                      {tab.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
-        {activeTab === 'citizen' && (
-          <CitizenPortal
-            auth={auth}
-            systemInfo={systemInfo}
-            onComplaintCreated={refreshSystemState}
-          />
-        )}
-        {activeTab === 'review' && (
-          <ReviewQueueView
-            auth={auth}
-            departments={departments}
-            onUpdated={refreshSystemState}
-          />
-        )}
-        {activeTab === 'departments' && (
-          <DepartmentQueueView
-            auth={auth}
-            departments={departments}
-            onUpdated={refreshSystemState}
-          />
-        )}
-        {activeTab === 'admin' && (
-          <AdminDashboardView
-            auth={auth}
-            systemInfo={systemInfo}
-            onSystemChanged={refreshSystemState}
-          />
-        )}
-        {activeTab === 'evaluation' && <EvaluationLabView auth={auth} />}
-      </main>
-
-      {/* Academic Disclaimer Footer */}
-      <footer className="border-t border-slate-200 bg-white py-3 px-4 sm:px-6 text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
-          <span>
-            {systemInfo?.disclaimer ??
-              'Standalone academic demonstrator with configurable SLA rules. Not connected to live CPGRAMS or municipal portals.'}
-          </span>
-          <span className="mono-num">
-            {systemInfo ? `${systemInfo.model_name} (${systemInfo.model_version})` : 'Loading model info...'}
-          </span>
-        </div>
-      </footer>
-    </div>
+            <CommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} />
+            <Toaster position="bottom-right" richColors />
+          </BrowserRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
   );
 }
 
