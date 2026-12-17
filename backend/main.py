@@ -21,7 +21,7 @@ from backend.api.admin_v2_routes import router as admin_v2_router
 from backend.api.auth_routes import router as auth_router
 from backend.api.citizen_routes import router as citizen_router
 from backend.api.staff_routes import router as staff_router
-from backend.core.config import CORS_ORIGINS, DEMO_MODE, ROOT_DIR
+from backend.core.config import CORS_ORIGINS, DEMO_MODE, IS_VERCEL, ROOT_DIR
 from backend.database import Base, SessionLocal, engine, get_db
 from backend.models import AuditLog, Complaint, Department, Escalation, SLAConfig, User
 from backend.schemas import (
@@ -84,11 +84,11 @@ async def lifespan(_app: FastAPI):
     finally:
         db.close()
 
-    if not scheduler.running:
+    if not IS_VERCEL and not scheduler.running:
         scheduler.add_job(_scheduled_sla_job, "interval", seconds=60, id="sla_overdue_check", replace_existing=True)
         scheduler.start()
     yield
-    if scheduler.running:
+    if not IS_VERCEL and scheduler.running:
         scheduler.shutdown(wait=False)
 
 

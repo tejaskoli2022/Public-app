@@ -8,23 +8,41 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = ROOT_DIR / "data"
-UPLOADS_DIR = ROOT_DIR / "uploads"
+IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+
+if IS_VERCEL:
+    UPLOADS_DIR = Path("/tmp/civicflow_uploads")
+    DEFAULT_DB_PATH = Path("/tmp/grievance_system.db")
+else:
+    UPLOADS_DIR = ROOT_DIR / "uploads"
+    DEFAULT_DB_PATH = DATA_DIR / "grievance_system.db"
+
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_DB_PATH = DATA_DIR / "grievance_system.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
 
 # Secret key loaded from env; ephemeral random fallback for local dev only
 SECRET_KEY = os.getenv("CIVICFLOW_SECRET_KEY") or secrets.token_urlsafe(32)
 DEMO_MODE = os.getenv("CIVICFLOW_DEMO_MODE", "true").lower() in {"1", "true", "yes"}
-COOKIE_SECURE = os.getenv("CIVICFLOW_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
+COOKIE_SECURE = os.getenv("CIVICFLOW_COOKIE_SECURE", "true" if IS_VERCEL else "false").lower() in {"1", "true", "yes"}
 SESSION_TTL_HOURS = int(os.getenv("CIVICFLOW_SESSION_TTL_HOURS", "12"))
+
+_default_origins = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8011",
+    "http://localhost:8011",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+if os.getenv("VERCEL_URL"):
+    _default_origins.append(f"https://{os.getenv('VERCEL_URL')}")
+if os.getenv("VERCEL_PROJECT_PRODUCTION_URL"):
+    _default_origins.append(f"https://{os.getenv('VERCEL_PROJECT_PRODUCTION_URL')}")
+
 CORS_ORIGINS = [
     origin.strip()
-    for origin in os.getenv(
-        "CIVICFLOW_CORS_ORIGINS",
-        "http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:8011,http://localhost:8011,http://127.0.0.1:5173,http://localhost:5173",
-    ).split(",")
+    for origin in os.getenv("CIVICFLOW_CORS_ORIGINS", ",".join(_default_origins)).split(",")
     if origin.strip()
 ]
 

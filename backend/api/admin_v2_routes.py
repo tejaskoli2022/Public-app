@@ -20,7 +20,7 @@ from sklearn.svm import LinearSVC
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from backend.core.config import DEMO_MODE, ROOT_DIR
+from backend.core.config import DEMO_MODE, IS_VERCEL, ROOT_DIR
 from backend.database import get_db
 from backend.models import (
     AuditLog,
@@ -491,52 +491,57 @@ def train_candidate_model(
     auth=Depends(require_roles({"admin"})),
 ):
     """Train a candidate model combining v2 training data with admin-approved human feedback."""
-    import pandas as pd
+    import csv
 
     role, actor, _user = auth
     approved = db.scalars(
         select(TrainingFeedback).where(TrainingFeedback.review_status == "APPROVED")
     ).all()
     v2_path = ROOT_DIR / "data" / "grievances_v2_dataset.csv"
-    df = pd.read_csv(v2_path)
-    df["clean_text"] = df["complaint_text"].astype(str).map(preprocess_text)
+    texts: list[str] = []
+    labels: list[str] = []
+    with v2_path.open("r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            cleaned = preprocess_text(str(row["complaint_text"]))
+            if cleaned:
+                texts.append(cleaned)
+                labels.append(str(row["department_label"]))
 
-    if approved:
-        fb_rows = pd.DataFrame(
-            [
-                {
-                    "complaint_text": r.complaint_text,
-                    "clean_text": preprocess_text(r.complaint_text),
-                    "department_label": r.corrected_label,
-                }
-                for r in approved
-            ]
-        )
-        df = pd.concat([df[["complaint_text", "clean_text", "department_label"]], fb_rows], ignore_index=True)
+    for r in approved:
+        cleaned = preprocess_text(r.complaint_text)
+        if cleaned:
+            texts.append(cleaned)
+            labels.append(r.corrected_label)
 
-    train_df, test_df = train_test_split(df, test_size=0.2, stratify=df["department_label"], random_state=42)
+    x_train, x_test, y_train, y_test = train_test_split(texts, labels, test_size=0.2, stratify=labels, random_state=42)
     pipe = Pipeline(
         [
             ("tfidf", TfidfVectorizer(ngram_range=(1, 2), min_df=1, max_df=0.95, sublinear_tf=True)),
             ("clf", CalibratedClassifierCV(LinearSVC(C=1.0, class_weight="balanced", random_state=42), cv=5, method="sigmoid")),
         ]
     )
-    pipe.fit(train_df["clean_text"], train_df["department_label"])
-    preds = pipe.predict(test_df["clean_text"])
-    acc = round(float(accuracy_score(test_df["department_label"], preds)), 4)
-    mf1 = round(float(f1_score(test_df["department_label"], preds, average="macro", zero_division=0)), 4)
+    pipe.fit(x_train, y_train)
+    preds = pipe.predict(x_test)
+    acc = round(float(accuracy_score(y_test, preds)), 4)
+    mf1 = round(float(f1_score(y_test, preds, average="macro", zero_division=0)), 4)
 
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     version_tag = f"civicflow-candidate-{ts_tag}"
-    rel_artifact = f"ml/artifacts/{version_tag}.joblib"
-    abs_artifact = ROOT_DIR / rel_artifact
+    if IS_VERCEL:
+        artifact_dir = Path("/tmp/civicflow_artifacts")
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        abs_artifact = artifact_dir / f"{version_tag}.joblib"
+        stored_path = str(abs_artifact)
+    else:
+        stored_path = f"ml/artifacts/{version_tag}.joblib"
+        abs_artifact = ROOT_DIR / stored_path
 
     classifier = _get_classifier()
     bundle = {
         "pipeline": pipe,
         "model_name": "Word TF-IDF + Calibrated SVM (Candidate w/ Approved Feedback)",
         "model_version": version_tag,
-        "departments": sorted(df["department_label"].unique().tolist()),
+        "departments": sorted(set(labels)),
         "selected_threshold": classifier.default_threshold,
         "trained_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -545,7 +550,7 @@ def train_candidate_model(
     mv = ModelVersion(
         version_tag=version_tag,
         model_name=bundle["model_name"],
-        artifact_path=rel_artifact,
+        artifact_path=stored_path,
         accuracy=acc,
         macro_f1=mf1,
         threshold=classifier.default_threshold,
@@ -573,7 +578,8 @@ def deploy_or_rollback_model(
     target = db.scalar(select(ModelVersion).where(ModelVersion.version_tag == version_tag))
     if not target:
         raise HTTPException(status_code=404, detail="Model version not found.")
-    abs_path = ROOT_DIR / target.artifact_path
+    p = Path(target.artifact_path)
+    abs_path = p if p.is_absolute() else (ROOT_DIR / p)
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Model artifact file missing on disk.")
 
